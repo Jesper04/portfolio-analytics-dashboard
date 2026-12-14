@@ -7,3 +7,7 @@ yarn-error.log*
 coverage
 server/.env
 .env
+
+# Portfolio data: never commit
+data/
+server/cache/

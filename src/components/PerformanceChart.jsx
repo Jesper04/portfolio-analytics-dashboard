@@ -1,299 +1,295 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useMemo, useState } from 'react'
 import {
-  LineChart, Line, BarChart, Bar,
-  XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine, Legend,
+  ComposedChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer,
+  ReferenceLine, ReferenceArea, CartesianGrid,
 } from 'recharts'
+import { pct, gbp, date as fmtDate } from '../lib/format'
 
-const PERIODS = ['1W', '1M', '6M', 'YTD', '1Y', '3Y', '5Y', '10Y', 'ALL']
-
-const COLORS = {
-  portfolio: '#C4A96A',
-  sp500:     '#78A896',
-  ftse100:   '#8896A8',
+// Validated (dataviz validator, dark surface #161410, all pairs): gold, blue and rose pass
+// lightness, chroma, CVD and contrast checks. Every line is also named in the legend.
+const COLOR = {
+  primary:   '#BF9640',
+  benchmark: '#4A94D4', // also the "same cash flows into the S&P 500" line: same index
+  secondary: '#C46FA0',
+  invested:  '#8C8478',
 }
 
-const SERIES_LABELS = {
-  portfolio: 'Your Portfolio',
-  sp500:     'S&P 500',
-  ftse100:   'FTSE 100',
+// Lines are shown as an index: 100 at the start of the selected range.
+const ix = r => (r == null ? '—' : (100 * (1 + r)).toFixed(r > 9 ? 0 : 1))
+const ixPct = r => (r == null ? '—' : `${ix(r)}  (${pct(r, 1)})`)
+
+const RANGES = [
+  { id: '1M',  months: 1 },
+  { id: '3M',  months: 3 },
+  { id: '6M',  months: 6 },
+  { id: 'YTD', ytd: true },
+  { id: '1Y',  months: 12 },
+  { id: '3Y',  months: 36 },
+  { id: '5Y',  months: 60 },
+  { id: 'ALL' },
+]
+
+const ts = iso => Date.parse(`${iso}T00:00:00Z`)
+
+function rangeStart(range, lastIso) {
+  const last = new Date(`${lastIso}T00:00:00Z`)
+  if (range.ytd) return Date.UTC(last.getUTCFullYear(), 0, 1) - 86400000 // include 31 Dec
+  if (range.months) return Date.UTC(last.getUTCFullYear(), last.getUTCMonth() - range.months, last.getUTCDate())
+  return -Infinity
 }
 
-function formatDate(dateStr, period) {
-  const d = new Date(dateStr + 'T00:00:00Z')
-  if (['1W', '1M'].includes(period)) {
-    return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
-  }
-  if (['6M', 'YTD', '1Y'].includes(period)) {
-    return d.toLocaleDateString('en-GB', { month: 'short', year: '2-digit' })
-  }
-  return d.toLocaleDateString('en-GB', { month: 'short', year: 'numeric' })
+// Ranges are offered only when the history reaches back far enough to fill them.
+function availableRanges(firstIso, lastIso) {
+  if (!firstIso || !lastIso) return [RANGES.at(-1)]
+  const first = ts(firstIso)
+  return RANGES.filter(r => !r.months && !r.ytd ? true : first <= rangeStart(r, lastIso))
 }
 
-function fmtGbp(v) {
-  return '£' + Number(v).toLocaleString('en-GB', { minimumFractionDigits: 0, maximumFractionDigits: 0 })
+function niceTicks(min, max, count = 6) {
+  if (!Number.isFinite(min) || !Number.isFinite(max) || min === max) return [min]
+  const step = (max - min) / (count - 1)
+  return Array.from({ length: count }, (_, i) => Math.round(min + i * step))
 }
 
-function fmtPct(v) {
-  if (v == null) return '—'
-  return `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`
+function tickLabel(t, spanDays) {
+  const iso = new Date(t).toISOString().slice(0, 10)
+  return fmtDate(iso, spanDays > 400 ? 'month' : 'short')
 }
 
-function ReturnTooltip({ active, payload, label, period }) {
-  if (!active || !payload?.length) return null
-  return (
-    <div className="chart-tooltip">
-      <p className="chart-tooltip-date">{label ? formatDate(label, period) : ''}</p>
-      {payload.map(entry => (
-        <p key={entry.dataKey} className="chart-tooltip-row" style={{ color: entry.color }}>
-          <span>{SERIES_LABELS[entry.dataKey]}</span>
-          <span className={entry.value >= 0 ? 'positive' : 'negative'}>{fmtPct(entry.value)}</span>
-        </p>
-      ))}
-    </div>
-  )
-}
+export default function PerformanceChart({ chart, inceptionDate }) {
+  const points = chart.points
+  const first = points[0]?.date
+  const last = points.at(-1)?.date
+  const ranges = useMemo(() => availableRanges(first, last), [first, last])
 
-function ValueTooltip({ active, payload, label, period }) {
-  if (!active || !payload?.length) return null
-  return (
-    <div className="chart-tooltip">
-      <p className="chart-tooltip-date">{label ? formatDate(label, period) : ''}</p>
-      <p className="chart-tooltip-row" style={{ color: COLORS.portfolio }}>
-        <span>Portfolio value</span>
-        <span>{fmtGbp(payload[0].value)}</span>
-      </p>
-    </div>
-  )
-}
+  const [mode, setMode] = useState('return')
+  const [measure, setMeasure] = useState(chart.measures[0].key)
+  const [rangeId, setRangeId] = useState('ALL')
+  const range = ranges.find(r => r.id === rangeId) ?? ranges.at(-1)
+  const measureLabel = chart.measures.find(m => m.key === measure)?.label ?? chart.measures[0].label
 
-function AnnualTooltip({ active, payload, label }) {
-  if (!active || !payload?.length) return null
-  return (
-    <div className="chart-tooltip">
-      <p className="chart-tooltip-date">{label}</p>
-      {payload.map(entry => entry.value != null && (
-        <p key={entry.dataKey} className="chart-tooltip-row" style={{ color: entry.fill }}>
-          <span>{SERIES_LABELS[entry.dataKey]}</span>
-          <span className={entry.value >= 0 ? 'positive' : 'negative'}>{fmtPct(entry.value)}</span>
-        </p>
-      ))}
-    </div>
-  )
-}
+  const start = last ? rangeStart(range, last) : -Infinity
+  const secondary = chart.secondary ?? null // e.g. holdings only, drawn next to the primary line
+  const model = chart.model
+  const modelUntil = model ? ts(model.until) : null
 
-export default function PerformanceChart({ transactions, deposits = [] }) {
-  const [period, setPeriod]       = useState('ALL')
-  const [view, setView]           = useState('annual')
-  const [data, setData]           = useState(null)
-  const [loading, setLoading]     = useState(false)
-  const [error, setError]         = useState(null)
-  const [selectedYear, setSelectedYear] = useState(null)
+  // ── Return mode: rebase every line to the start of the selected range ──
+  const returnData = useMemo(() => {
+    const inRange = points.filter(p => ts(p.date) >= start && p[measure] != null)
+    if (!inRange.length) return []
+    const p0 = inRange[0][measure]
+    // The benchmark may start later (Reodor: at inception). Start it on the portfolio line.
+    const bIdx = inRange.findIndex(p => p.benchmark != null)
+    const bAnchor = bIdx === -1 ? null : inRange[bIdx]
+    return inRange.map(p => {
+      const t = ts(p.date)
+      const r = p[measure] / p0 - 1
+      const row = { t, date: p.date }
+      if (modelUntil != null && t <= modelUntil) row.model = r
+      if (modelUntil == null || t >= modelUntil) row.primary = r
+      if (bAnchor && p.benchmark != null) {
+        row.benchmark = (bAnchor[measure] / p0) * (p.benchmark / bAnchor.benchmark) - 1
+      }
+      if (secondary && p[secondary.key] != null && inRange[0][secondary.key]) {
+        row.secondary = p[secondary.key] / inRange[0][secondary.key] - 1
+      }
+      return row
+    })
+  }, [points, start, measure, modelUntil, secondary])
 
-  const loadPerformance = useCallback(async (p) => {
-    setLoading(true)
-    setError(null)
-    try {
-      const res = await fetch('/api/portfolio/performance', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ transactions, period: p, deposits }),
-      })
-      const text = await res.text()
-      if (!text) throw new Error('No response from server — is the backend running?')
-      const json = JSON.parse(text)
-      if (!res.ok) throw new Error(json.error || 'Failed to load')
-      setData(json)
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setLoading(false)
-    }
-  }, [transactions, deposits])
+  // ── Value mode: £ value against money put in (and the same flows into the benchmark) ──
+  const shadowKey = chart.value.shadow?.key
+  const valueData = useMemo(() => chart.value.points
+    .filter(p => ts(p.date) >= start)
+    .map(p => ({
+      t: ts(p.date), date: p.date, value: p.value, invested: p.invested,
+      shadow: shadowKey ? p[shadowKey] : undefined,
+    })),
+  [chart.value.points, start, shadowKey])
 
-  useEffect(() => {
-    if (transactions?.length) loadPerformance(period)
-  }, [transactions, period, loadPerformance])
+  const data = mode === 'return' ? returnData : valueData
+  const tMin = data[0]?.t
+  const tMax = data.at(-1)?.t
+  const spanDays = (tMax - tMin) / 86400000
+  const ticks = niceTicks(tMin, tMax, spanDays < 20 ? 3 : 6)
 
-  const returnSeries  = data?.series ?? []
-  const valueSeries   = data?.valueSeries ?? []
-  const annualReturns = (data?.annualReturns ?? []).map(r => ({
-    ...r,
-    label: r.partial ? `${r.year}*` : `${r.year}`,
-  }))
-
-  const activeSeries = view === 'value' ? valueSeries : returnSeries
-
-  const tickCount = activeSeries.length
-  const tickEvery = tickCount <= 30 ? 1 : tickCount <= 90 ? 7 : tickCount <= 200 ? 4 : tickCount <= 500 ? 8 : 12
-  const ticks = activeSeries
-    .map((p, i) => ({ ...p, i }))
-    .filter(({ i }) => i % tickEvery === 0)
-    .map(p => p.date)
-
-  const hasAnnual = annualReturns.length >= 2
+  const lastRow = returnData.at(-1)
+  const endPrimary = lastRow ? (lastRow.primary ?? lastRow.model) : null
+  const endBench = lastRow?.benchmark
+  const endSecondary = lastRow?.secondary
+  const showModel = mode === 'return' && modelUntil != null && tMin != null && tMin < modelUntil
+  const lastValue = valueData.at(-1)
 
   return (
     <article className="card chart-card">
-      <div className="card-header">
+      <div className="card-header chart-header">
         <h2 className="card-title">Performance</h2>
         <div className="chart-controls">
-          <div className="view-tabs">
-            <button className={`view-tab${view === 'annual' ? ' view-tab--active' : ''}`} onClick={() => setView('annual')}>By Year</button>
-            <button className={`view-tab${view === 'return' ? ' view-tab--active' : ''}`} onClick={() => setView('return')}>% Return</button>
-            <button className={`view-tab${view === 'value'  ? ' view-tab--active' : ''}`} onClick={() => setView('value')}>£ Value</button>
+          {mode === 'return' && chart.measures.length > 1 && (
+            <div className="view-tabs" role="group" aria-label="Measure">
+              {chart.measures.map(m => (
+                <button key={m.key} className={`view-tab${measure === m.key ? ' view-tab--active' : ''}`}
+                  onClick={() => setMeasure(m.key)} aria-pressed={measure === m.key}>{m.label}</button>
+              ))}
+            </div>
+          )}
+          <div className="view-tabs" role="group" aria-label="Chart type">
+            <button className={`view-tab${mode === 'return' ? ' view-tab--active' : ''}`}
+              onClick={() => setMode('return')} aria-pressed={mode === 'return'}>Index</button>
+            <button className={`view-tab${mode === 'value' ? ' view-tab--active' : ''}`}
+              onClick={() => setMode('value')} aria-pressed={mode === 'value'}>£ Value</button>
           </div>
-          <div className="period-tabs">
-            {PERIODS.map(p => (
-              <button key={p} className={`period-tab${period === p ? ' period-tab--active' : ''}`}
-                onClick={() => setPeriod(p)} disabled={loading}>{p}</button>
+          <div className="period-tabs" role="group" aria-label="Time range">
+            {ranges.map(r => (
+              <button key={r.id} className={`period-tab${range.id === r.id ? ' period-tab--active' : ''}`}
+                onClick={() => setRangeId(r.id)} aria-pressed={range.id === r.id}>{r.id}</button>
             ))}
           </div>
         </div>
       </div>
 
+      {/* Legend with end-of-range values (direct labels) */}
+      <div className="chart-legend">
+        {mode === 'return' ? (
+          <>
+            <LegendItem color={COLOR.primary} label={measureLabel} value={ixPct(endPrimary)} />
+            {secondary && endSecondary != null && (
+              <LegendItem color={COLOR.secondary} label={secondary.label} value={ixPct(endSecondary)} />
+            )}
+            {endBench != null && (
+              <LegendItem color={COLOR.benchmark} label={chart.benchmark.label} value={ixPct(endBench)} />
+            )}
+            {showModel && <LegendItem color={COLOR.primary} dashed label={`${model.label} (before inception)`} />}
+          </>
+        ) : (
+          <>
+            <LegendItem color={COLOR.primary} label={chart.value.valueLabel} value={gbp(lastValue?.value, 0)} />
+            {shadowKey && lastValue?.shadow != null && (
+              <LegendItem color={COLOR.benchmark} label={chart.value.shadow.label} value={gbp(lastValue.shadow, 0)} />
+            )}
+            <LegendItem color={COLOR.invested} dashed label={chart.value.investedLabel} value={gbp(lastValue?.invested, 0)} />
+          </>
+        )}
+        <span className="chart-legend-range">
+          {data.length ? `${fmtDate(data[0].date)} – ${fmtDate(data.at(-1).date)}` : ''}
+        </span>
+      </div>
+
       <div className="chart-wrap">
-        {loading && (
-          <div className="chart-overlay">
-            <svg className="spinner" width="32" height="32" viewBox="0 0 44 44" fill="none">
-              <circle cx="22" cy="22" r="16" stroke="currentColor" strokeWidth="1.5" strokeOpacity="0.15" />
-              <path d="M22 6 A16 16 0 0 1 38 22" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-            </svg>
-            <span className="chart-overlay-text">Loading {period} data…</span>
-          </div>
-        )}
+        {data.length < 2 ? (
+          <p className="chart-empty">Not enough data in this range yet.</p>
+        ) : (
+          <ResponsiveContainer width="100%" height={340}>
+            <ComposedChart data={data} margin={{ top: 12, right: 12, left: 4, bottom: 0 }}>
+              <CartesianGrid vertical={false} stroke="rgba(234,228,217,0.06)" />
+              <XAxis dataKey="t" type="number" scale="time" domain={[tMin, tMax]} ticks={ticks}
+                tickFormatter={t => tickLabel(t, spanDays)}
+                tick={{ fill: '#8C8478', fontSize: 11, fontFamily: 'IBM Plex Mono' }}
+                axisLine={{ stroke: 'rgba(234,228,217,0.10)' }} tickLine={false} minTickGap={24} />
+              <YAxis
+                tickFormatter={v => (mode === 'return' ? ix(v) : gbp(v, 0))}
+                tick={{ fill: '#8C8478', fontSize: 11, fontFamily: 'IBM Plex Mono' }}
+                axisLine={false} tickLine={false} width={mode === 'return' ? 52 : 70}
+                domain={['auto', 'auto']} />
 
-        {error && !loading && (
-          <div className="chart-overlay">
-            <span className="chart-overlay-text upload-error">{error}</span>
-          </div>
-        )}
+              {showModel && (
+                <ReferenceArea x1={tMin} x2={modelUntil} fill="#BF9640" fillOpacity={0.05} ifOverflow="hidden"
+                  label={{ value: 'Model record', position: 'insideTopLeft', fill: '#8C8478', fontSize: 11, fontFamily: 'IBM Plex Mono' }} />
+              )}
+              {mode === 'return' && inceptionDate && ts(inceptionDate) > tMin && ts(inceptionDate) <= tMax && (
+                <ReferenceLine x={ts(inceptionDate)} stroke="rgba(234,228,217,0.25)" strokeDasharray="3 3"
+                  label={{ value: 'Inception', position: 'insideTopRight', fill: '#8C8478', fontSize: 11, fontFamily: 'IBM Plex Mono' }} />
+              )}
+              {mode === 'return' && <ReferenceLine y={0} stroke="rgba(234,228,217,0.17)" />}
 
-        {!loading && !error && view === 'annual' && !hasAnnual && (
-          <div className="chart-overlay">
-            <span className="chart-overlay-text">Select a longer period to see annual returns</span>
-          </div>
-        )}
+              <Tooltip content={<ChartTooltip mode={mode} chart={chart} measureLabel={measureLabel} />}
+                cursor={{ stroke: 'rgba(234,228,217,0.25)', strokeWidth: 1 }} />
 
-        {!loading && !error && view !== 'annual' && activeSeries.length === 0 && (
-          <div className="chart-overlay">
-            <span className="chart-overlay-text">No data available for this period</span>
-          </div>
-        )}
-
-        {/* By Year — grouped bar chart */}
-        {!loading && view === 'annual' && hasAnnual && (
-          <ResponsiveContainer width="100%" height={320}>
-            <BarChart data={annualReturns} margin={{ top: 8, right: 16, left: 0, bottom: 0 }} barCategoryGap="28%"
-              style={{ cursor: 'pointer' }}
-              onClick={e => {
-                const yr = e?.activePayload?.[0]?.payload
-                if (yr) setSelectedYear(prev => prev?.year === yr.year ? null : yr)
-              }}>
-              <XAxis dataKey="label"
-                tick={{ fill: 'var(--text-3)', fontSize: 11, fontFamily: 'var(--font-mono)' }}
-                axisLine={{ stroke: 'var(--border)' }} tickLine={false} />
-              <YAxis tickFormatter={v => `${v >= 0 ? '+' : ''}${v}%`}
-                tick={{ fill: 'var(--text-3)', fontSize: 11, fontFamily: 'var(--font-mono)' }}
-                axisLine={false} tickLine={false} width={58} />
-              <ReferenceLine y={0} stroke="var(--border-mid)" />
-              <Tooltip content={<AnnualTooltip />} />
-              <Legend formatter={key => (
-                <span style={{ color: 'var(--text-2)', fontSize: 12, fontFamily: 'var(--font-mono)' }}>
-                  {SERIES_LABELS[key]}
-                </span>
-              )} />
-              <Bar dataKey="portfolio" fill={COLORS.portfolio} radius={[2, 2, 0, 0]} maxBarSize={28} />
-              <Bar dataKey="sp500"     fill={COLORS.sp500}     radius={[2, 2, 0, 0]} maxBarSize={28} />
-              <Bar dataKey="ftse100"   fill={COLORS.ftse100}   radius={[2, 2, 0, 0]} maxBarSize={28} />
-            </BarChart>
-          </ResponsiveContainer>
-        )}
-
-        {/* % Return — line chart vs benchmarks */}
-        {!loading && view === 'return' && returnSeries.length > 0 && (
-          <ResponsiveContainer width="100%" height={320}>
-            <LineChart data={returnSeries} margin={{ top: 8, right: 16, left: 0, bottom: 0 }}>
-              <XAxis dataKey="date" ticks={ticks} tickFormatter={d => formatDate(d, period)}
-                tick={{ fill: 'var(--text-3)', fontSize: 11, fontFamily: 'var(--font-mono)' }}
-                axisLine={{ stroke: 'var(--border)' }} tickLine={false} />
-              <YAxis tickFormatter={v => `${v >= 0 ? '+' : ''}${v}%`}
-                tick={{ fill: 'var(--text-3)', fontSize: 11, fontFamily: 'var(--font-mono)' }}
-                axisLine={false} tickLine={false} width={58} />
-              <ReferenceLine y={0} stroke="var(--border-mid)" strokeDasharray="3 3" />
-              <Tooltip content={<ReturnTooltip period={period} />} />
-              <Legend formatter={key => (
-                <span style={{ color: 'var(--text-2)', fontSize: 12, fontFamily: 'var(--font-mono)' }}>
-                  {SERIES_LABELS[key]}
-                </span>
-              )} />
-              <Line type="monotone" dataKey="portfolio" stroke={COLORS.portfolio} strokeWidth={1.8} dot={false} connectNulls />
-              <Line type="monotone" dataKey="sp500"     stroke={COLORS.sp500}     strokeWidth={1.2} dot={false} connectNulls strokeDasharray="4 2" />
-              <Line type="monotone" dataKey="ftse100"   stroke={COLORS.ftse100}   strokeWidth={1.2} dot={false} connectNulls strokeDasharray="4 2" />
-            </LineChart>
-          </ResponsiveContainer>
-        )}
-
-        {/* £ Value — single line chart */}
-        {!loading && view === 'value' && valueSeries.length > 0 && (
-          <ResponsiveContainer width="100%" height={320}>
-            <LineChart data={valueSeries} margin={{ top: 8, right: 16, left: 0, bottom: 0 }}>
-              <XAxis dataKey="date" ticks={ticks} tickFormatter={d => formatDate(d, period)}
-                tick={{ fill: 'var(--text-3)', fontSize: 11, fontFamily: 'var(--font-mono)' }}
-                axisLine={{ stroke: 'var(--border)' }} tickLine={false} />
-              <YAxis tickFormatter={v => fmtGbp(v)}
-                tick={{ fill: 'var(--text-3)', fontSize: 11, fontFamily: 'var(--font-mono)' }}
-                axisLine={false} tickLine={false} width={72} />
-              <Tooltip content={<ValueTooltip period={period} />} />
-              <Line type="monotone" dataKey="value" stroke={COLORS.portfolio} strokeWidth={1.8} dot={false} connectNulls />
-            </LineChart>
+              {mode === 'return' ? (
+                <>
+                  <Line dataKey="benchmark" stroke={COLOR.benchmark} strokeWidth={2} dot={false}
+                    activeDot={{ r: 4, stroke: '#161410', strokeWidth: 2 }} isAnimationActive={false} connectNulls />
+                  {secondary && (
+                    <Line dataKey="secondary" stroke={COLOR.secondary} strokeWidth={2} dot={false}
+                      activeDot={{ r: 4, stroke: '#161410', strokeWidth: 2 }} isAnimationActive={false} />
+                  )}
+                  <Line dataKey="model" stroke={COLOR.primary} strokeWidth={2} strokeDasharray="5 4" dot={false}
+                    activeDot={{ r: 4, stroke: '#161410', strokeWidth: 2 }} isAnimationActive={false} />
+                  <Line dataKey="primary" stroke={COLOR.primary} strokeWidth={2} dot={false}
+                    activeDot={{ r: 4, stroke: '#161410', strokeWidth: 2 }} isAnimationActive={false} />
+                </>
+              ) : (
+                <>
+                  <Line dataKey="invested" type="stepAfter" stroke={COLOR.invested} strokeWidth={1.5} strokeDasharray="4 4"
+                    dot={false} activeDot={false} isAnimationActive={false} />
+                  {shadowKey && (
+                    <Line dataKey="shadow" stroke={COLOR.benchmark} strokeWidth={2} dot={false}
+                      activeDot={{ r: 4, stroke: '#161410', strokeWidth: 2 }} isAnimationActive={false} />
+                  )}
+                  <Line dataKey="value" stroke={COLOR.primary} strokeWidth={2} dot={data.length < 8 ? { r: 3, fill: COLOR.primary } : false}
+                    activeDot={{ r: 4, stroke: '#161410', strokeWidth: 2 }} isAnimationActive={false} />
+                </>
+              )}
+            </ComposedChart>
           </ResponsiveContainer>
         )}
       </div>
 
-      {/* Footnote for partial years */}
-      {view === 'annual' && hasAnnual && annualReturns.some(r => r.partial) && (
-        <p className="chart-footnote">* Partial year — return measured from first/last available data point</p>
-      )}
-
-      {view === 'annual' && selectedYear && (
-        <div className="year-detail">
-          <div className="year-detail-header">
-            <span className="year-detail-title">{selectedYear.year}{selectedYear.partial ? '*' : ''} breakdown</span>
-            <button className="year-detail-close" onClick={() => setSelectedYear(null)}>✕</button>
-          </div>
-          <div className="year-detail-cols">
-            {selectedYear.topHoldings?.length > 0 && (
-              <div className="year-detail-group">
-                <p className="year-detail-label">Best performers</p>
-                {selectedYear.topHoldings.map(h => (
-                  <div key={h.ticker} className="year-detail-row">
-                    <span className="ticker">{h.ticker}</span>
-                    <span className={h.return >= 0 ? 'positive' : 'negative'}>
-                      {h.return >= 0 ? '+' : ''}{h.return}%
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-            {selectedYear.bottomHoldings?.length > 0 && (
-              <div className="year-detail-group">
-                <p className="year-detail-label">Worst performers</p>
-                {selectedYear.bottomHoldings.map(h => (
-                  <div key={h.ticker} className="year-detail-row">
-                    <span className="ticker">{h.ticker}</span>
-                    <span className={h.return >= 0 ? 'positive' : 'negative'}>
-                      {h.return >= 0 ? '+' : ''}{h.return}%
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-            {!selectedYear.topHoldings?.length && !selectedYear.bottomHoldings?.length && (
-              <p className="year-detail-empty">No price data available for this year</p>
-            )}
-          </div>
-        </div>
+      {mode === 'value' && chart.model && (
+        <p className="chart-footnote">£ values start at inception; the model record has no £ history.</p>
       )}
     </article>
+  )
+}
+
+function LegendItem({ color, label, value, dashed }) {
+  return (
+    <span className="legend-item">
+      <svg width="18" height="8" aria-hidden="true">
+        <line x1="1" y1="4" x2="17" y2="4" stroke={color} strokeWidth="2" strokeLinecap="round"
+          strokeDasharray={dashed ? '4 3' : undefined} />
+      </svg>
+      <span className="legend-label">{label}</span>
+      {value != null && <span className="legend-value">{value}</span>}
+    </span>
+  )
+}
+
+function ChartTooltip({ active, payload, mode, chart, measureLabel }) {
+  if (!active || !payload?.length) return null
+  const row = payload[0].payload
+  const lines = mode === 'return'
+    ? [
+        row.primary != null
+          ? { color: COLOR.primary, label: measureLabel, value: ixPct(row.primary) }
+          : row.model != null ? { color: COLOR.primary, dashed: true, label: `${measureLabel} (model)`, value: ixPct(row.model) } : null,
+        row.secondary != null ? { color: COLOR.secondary, label: chart.secondary.label, value: ixPct(row.secondary) } : null,
+        row.benchmark != null ? { color: COLOR.benchmark, label: chart.benchmark.label, value: ixPct(row.benchmark) } : null,
+        row.primary != null && row.benchmark != null
+          ? { label: 'Difference', value: `${row.primary >= row.benchmark ? '+' : '−'}${Math.abs(100 * (row.primary - row.benchmark)).toFixed(1)} pts` } : null,
+      ]
+    : [
+        { color: COLOR.primary, label: chart.value.valueLabel, value: gbp(row.value, 0) },
+        row.shadow != null ? { color: COLOR.benchmark, label: chart.value.shadow.label, value: gbp(row.shadow, 0) } : null,
+        row.invested != null ? { color: COLOR.invested, dashed: true, label: chart.value.investedLabel, value: gbp(row.invested, 0) } : null,
+        row.invested != null ? { label: 'Gain', value: gbp(row.value - row.invested, 0) } : null,
+      ]
+  return (
+    <div className="chart-tooltip">
+      <p className="chart-tooltip-date">{fmtDate(row.date)}</p>
+      {lines.filter(Boolean).map(l => (
+        <p key={l.label} className="chart-tooltip-row">
+          <span className="chart-tooltip-label">
+            {l.color && (
+              <svg width="12" height="8" aria-hidden="true">
+                <line x1="1" y1="4" x2="11" y2="4" stroke={l.color} strokeWidth="2" strokeDasharray={l.dashed ? '3 2' : undefined} />
+              </svg>
+            )}
+            {l.label}
+          </span>
+          <span>{l.value}</span>
+        </p>
+      ))}
+    </div>
   )
 }

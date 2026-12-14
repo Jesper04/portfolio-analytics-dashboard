@@ -1,21 +1,18 @@
 {
   "name": "reodor-server",
-  "version": "1.0.0",
-  "description": "Backend API for Reodor portfolio intelligence",
+  "version": "2.0.0",
+  "description": "Local API for the Reodor portfolio dashboard",
   "type": "commonjs",
   "main": "index.js",
+  "private": true,
   "scripts": {
     "start": "node index.js",
     "dev": "node --watch index.js",
     "test": "jest --runInBand"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.98.0",
-    "cors": "^2.8.5",
     "dotenv": "^17.4.2",
-    "express": "^4.19.2",
-    "multer": "^2.1.1",
-    "yahoo-finance2": "^3.14.1"
+    "express": "^4.19.2"
   },
   "devDependencies": {
     "jest": "^29.7.0",
